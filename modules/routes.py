@@ -1,5 +1,7 @@
 """
 modules/routes.py — Flask маршрути (API ендпоінти)
+ВИПРАВЛЕНО BUG-003: /api/clients тепер використовує batch-прогноз замість циклу
+ВИПРАВЛЕНО BUG-005: кількість рядків логу береться з конфігу (за замовч. 100)
 """
 import json
 import traceback
@@ -33,6 +35,7 @@ def generate():
         body = request.get_json(silent=True) or {}
         n = max(50, min(int(body.get("n", 300)), 3000))
 
+        # seed не передається — кожен виклик дає унікальні дані (BUG-001 fixed in data.py)
         df = data_module.generate(n=n)
         _state()["df"] = df
 
@@ -142,7 +145,7 @@ def predict():
 def clients():
     """
     Повертає всіх клієнтів з датасету разом із прогнозом відтоку.
-    Якщо модель не навчена — повертає дані без прогнозу (probability=null).
+    BUG-003 FIX: використовується batch-прогноз замість O(N) циклу.
     """
     try:
         state = _state()
@@ -152,9 +155,23 @@ def clients():
             return jsonify({"ok": False, "error": "Спочатку згенеруйте дані"}), 400
 
         model = state["model"]
-        records = []
 
-        for _, row in df.iterrows():
+        # Базові поля для всіх записів
+        feature_cols = [
+            "Термін (міс)", "Місячна оплата", "Загальна оплата",
+            "Дзвінки підтримки", "Тип договору", "Інтернет",
+            "Онлайн-захист", "Пенсіонер",
+        ]
+
+        records = []
+        if model.is_trained:
+            # BUG-003 FIX: batch predict — один виклик для всього датасету
+            feat_df = df[feature_cols].copy()
+            probs = model.predict_batch(feat_df)
+        else:
+            probs = None
+
+        for i, (_, row) in enumerate(df.iterrows()):
             rec = {
                 "CustomerID":          row.get("CustomerID", "—"),
                 "Термін (міс)":        int(row["Термін (міс)"]),
@@ -167,18 +184,8 @@ def clients():
                 "Пенсіонер":           int(row["Пенсіонер"]),
             }
 
-            if model.is_trained:
-                pred_row = pd.DataFrame([{
-                    "Термін (міс)":       rec["Термін (міс)"],
-                    "Місячна оплата":     rec["Місячна оплата"],
-                    "Загальна оплата":    rec["Загальна оплата"],
-                    "Дзвінки підтримки":  rec["Дзвінки підтримки"],
-                    "Тип договору":       rec["Тип договору"],
-                    "Інтернет":           rec["Інтернет"],
-                    "Онлайн-захист":      rec["Онлайн-захист"],
-                    "Пенсіонер":          rec["Пенсіонер"],
-                }])
-                prob = model.predict(pred_row)
+            if probs is not None:
+                prob = probs[i]
                 rec["probability"] = round(prob, 4)
                 rec["prediction"]  = "Відтік" if prob >= 0.5 else "Залишиться"
                 rec["risk"]        = "Високий" if prob >= 0.7 else "Середній" if prob >= 0.4 else "Низький"
@@ -200,8 +207,10 @@ def clients():
 @bp.route("/log")
 def log():
     try:
+        # BUG-005 FIX: кількість рядків береться з конфігу, дефолт 100 (було захардкоджено 80)
+        lines_limit = _cfg().get("log_lines", 100)
         path = Path(_cfg()["paths"]["log_file"])
-        lines = path.read_text(encoding="utf-8").splitlines()[-80:] if path.exists() else []
+        lines = path.read_text(encoding="utf-8").splitlines()[-lines_limit:] if path.exists() else []
         return jsonify({"ok": True, "lines": lines})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
